@@ -1,0 +1,12 @@
+{
+  "Disease::MESH:D003550": "Cystic Fibrosis",
+  "Disease::MESH:C063419": "CTAGE1 protein, human",
+  "Disease::MESH:D013167": "Spondylitis, Ankylosing",
+  "Disease::MESH:D006086": "Graft vs Host Disease",
+  "Disease::MESH:D001171": "Arthritis, Juvenile",
+  "Disease::MESH:D011565": "Psoriasis",
+  "Disease::MESH:D015535": "Arthritis, Psoriatic",
+  "Disease::MESH:D017511": "Pyoderma Gangrenosum",
+  "Disease::MESH:D001172": "Arthritis, Rheumatoid",
+  "Disease::MESH:D013262": "Stevens-Johnson Syndrome"
+}

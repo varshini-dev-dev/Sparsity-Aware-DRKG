@@ -31,13 +31,18 @@ from kg_common import (CKPT_DIR, section, require_checkpoints,
 
 SEED = 42
 DIM = 64
-LR = 0.005
+# Divergence fix history: (1) the BCE used default reduction="mean" and was
+# then divided by batch*(1+K) again -> loss ~1e-6 (fixed: reduction="sum");
+# (2) ComplEx scores are 3-way products, so embeddings must GROW from small
+# init — lr 0.001 left the model at ln(2) loss forever. KGE-standard Adam lr
+# with BCE (self-limiting via sigmoid saturation):
+LR = 0.05
 WEIGHT_DECAY = 1e-4
 NUM_NEGATIVES = 10
 BATCH_SIZE = 100_000
 MAX_EPOCHS = 40
-EVAL_EVERY = 10
-PATIENCE = 2
+EVAL_EVERY = 5
+PATIENCE = 4
 TREATS_OVERSAMPLE = 20
 
 
@@ -115,6 +120,20 @@ def main():
     section("03: COMPLEX TRAINING")
     best_val, best_state, bad_evals = -1.0, None, 0
     n_batches_total = math.ceil(n_train / BATCH_SIZE)
+
+    def save_complex(state, val_mrr, epoch):
+        """Write the current best weights immediately so a killed background
+        process can never lose them."""
+        torch.save({"ent_re": state["ent_re"], "ent_im": state["ent_im"],
+                    "rel_re": state["rel_re"], "rel_im": state["rel_im"],
+                    "dim": DIM, "treats_rel": treats_rel,
+                    "best_val_mrr": val_mrr,
+                    "config": {"lr": LR, "weight_decay": WEIGHT_DECAY,
+                               "dim": DIM, "num_negatives": NUM_NEGATIVES,
+                               "treats_oversample": TREATS_OVERSAMPLE,
+                               "seed": SEED, "best_epoch": epoch}},
+                   CKPT_DIR / "complex_model.pt")
+
     for epoch in range(1, MAX_EPOCHS + 1):
         perm = torch.randperm(n_train)
         total_loss, n_batches = 0.0, 0
@@ -151,14 +170,19 @@ def main():
                     neg_np[nb, k] = newneg
             neg = torch.from_numpy(neg_np)
             # ---- BCE on 1 positive + NUM_NEGATIVES negatives ----
+            # reduction="sum" is REQUIRED: the default is "mean", and summing
+            # a mean then dividing by len(bidx)*(1+K) again crushes the loss
+            # to ~1e-6 (the "loss 0.0000" we saw was this, not divergence).
             pos_score = score_batch(h, r, t)
             neg_score = score_batch(
                 h.unsqueeze(1).expand(-1, NUM_NEGATIVES),
                 r.unsqueeze(1).expand(-1, NUM_NEGATIVES), neg)
             loss = (F.binary_cross_entropy_with_logits(
-                        pos_score, torch.ones_like(pos_score)).sum()
+                        pos_score, torch.ones_like(pos_score),
+                        reduction="sum")
                     + F.binary_cross_entropy_with_logits(
-                        neg_score, torch.zeros_like(neg_score)).sum()) \
+                        neg_score, torch.zeros_like(neg_score),
+                        reduction="sum")) \
                 / (len(bidx) * (1 + NUM_NEGATIVES))
             opt.zero_grad()
             loss.backward()
@@ -183,6 +207,9 @@ def main():
                                   ["ent_re", "ent_im", "rel_re", "rel_im"],
                                   params)}
                 best_state["epoch"] = epoch
+                save_complex(best_state, best_val, epoch)
+                print(f"  [checkpoint] new best val MRR {best_val:.4f} "
+                      f"saved (epoch {epoch})")
             else:
                 bad_evals += 1
                 if bad_evals >= PATIENCE:
@@ -204,12 +231,8 @@ def main():
         candidates, known_true_pairs)
     print_results_table("ComplEx (validation)", df_val)
 
-    out = {"ent_re": ent_re.detach(), "ent_im": ent_im.detach(),
-           "rel_re": rel_re.detach(), "rel_im": rel_im.detach(),
-           "dim": DIM, "treats_rel": treats_rel, "best_val_mrr": best_val,
-           "config": {"lr": LR, "dim": DIM, "num_negatives": NUM_NEGATIVES,
-                       "treats_oversample": TREATS_OVERSAMPLE, "seed": SEED}}
-    torch.save(out, CKPT_DIR / "complex_model.pt")
+    if best_state is not None:
+        save_complex(best_state, best_val, best_state["epoch"])
     print(f"\nSaved: {CKPT_DIR / 'complex_model.pt'} (best epoch "
           f"{best_state['epoch'] if best_state else '-'}, val MRR {best_val:.4f})")
     print("STAGE 03 COMPLETE.")

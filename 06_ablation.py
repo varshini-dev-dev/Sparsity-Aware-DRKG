@@ -2,18 +2,16 @@
 06_ablation.py — Stage 6: ablation study (D9).
 
 Demonstrates the contribution of each sparsity-aware mechanism by training the
-SAME model class as stage 05 (imported from 05_sparsity_aware_rgcn.py — no
-reimplementation, no second evaluation code path) in three configurations:
+SAME model class / training routine as stage 05 (loaded from
+05_sparsity_aware_rgcn.py via importlib — no reimplementation, no second
+evaluation code path), each time switching exactly ONE mechanism off:
 
-    (a) self-gate only                (use_self_gate=True,  use_loss_reweighting=False)
-    (b) loss reweighting only         (use_self_gate=False, use_loss_reweighting=True)
-    (c) neither (== vanilla capacity) (use_self_gate=False, use_loss_reweighting=False)
+    (a) no MLP feature fusion   (raw frozen TransE input, no sparsity feats)
+    (b) no inverse-degree attention weighting (plain relational GAT)
+    (c) BCE loss instead of the self-adversarial margin loss
+    (d) no per-triple loss reweighting
 
-Config (c) is a SANITY CHECK that the gated/gated-off layer degenerates to the
-standard R-GCN update — it is NOT a replacement for stage 04's independently
-trained vanilla R-GCN result.
-
-Run AFTER: 01_data_prep.py (and 05 must exist as the class definition)
+Run AFTER: 01, 02 (TransE features), 05 must exist (class definition).
 Run BEFORE: 07_evaluation.py
 """
 
@@ -34,28 +32,41 @@ SPEC.loader.exec_module(stage05)
 
 def main():
     section("06: ABLATION STUDY — SETUP")
-    require_checkpoints([CKPT_DIR / "splits_and_mappings.pt"])
+    require_checkpoints([CKPT_DIR / "splits_and_mappings.pt",
+                         CKPT_DIR / "transe_model.pt"])
     set_seed(SEED)
     ckpt = load_splits()
-    print("Using the SAME SparsityAwareRGCN class and training routine as stage 05")
+    print("Using the SAME SparsityAwareGAT class and training routine as stage 05")
     print("(loaded from 05_sparsity_aware_rgcn.py via importlib).")
+    print("Full model (all 4 mechanisms on) is trained by stage 05 itself.")
 
     configs = [
-        ("ablation_selfgate_only", True, False, "self-gate only"),
-        ("ablation_reweighting_only", False, True, "loss-reweighting only"),
-        ("ablation_neither", False, False, "neither (sanity check)"),
+        # (checkpoint,              description,           flags)
+        ("ablation_nofusion", "no MLP feature fusion",
+         dict(use_feature_fusion=False)),
+        ("ablation_nodegreeweight", "no inverse-degree attention weighting",
+         dict(use_degree_weighting=False)),
+        ("ablation_bce", "BCE loss instead of self-adversarial margin",
+         dict(loss_type="bce")),
+        ("ablation_noreweight", "no per-triple loss reweighting",
+         dict(use_loss_reweighting=False)),
     ]
-    for ckpt_name, gate, reweight, desc in configs:
-        section(f"06: ABLATION — ({desc}) gate={gate}, reweighting={reweight}")
+    for ckpt_name, desc, flags in configs:
+        section(f"06: ABLATION — {desc} (flags: {flags})")
         model, best_state, best_val = stage05.train_sparsity_model(
-            ckpt, use_self_gate=gate, use_loss_reweighting=reweight,
-            name=desc)
+            ckpt, name=desc, **flags)
         out = CKPT_DIR / f"{ckpt_name}.pt"
         torch.save({"state_dict": {k: v for k, v in model.state_dict().items()},
-                    "config": {"dim": stage05.DIM, "num_bases": stage05.NUM_BASES,
+                    "config": {"dim": stage05.DIM, "heads": stage05.HEADS,
                                "lr": stage05.LR, "seed": SEED,
-                               "use_self_gate": gate,
-                               "use_loss_reweighting": reweight,
+                               "use_feature_fusion": flags.get(
+                                   "use_feature_fusion", True),
+                               "use_degree_weighting": flags.get(
+                                   "use_degree_weighting", True),
+                               "use_loss_reweighting": flags.get(
+                                   "use_loss_reweighting", True),
+                               "loss_type": flags.get("loss_type",
+                                                      "adv_margin"),
                                "best_epoch": best_state["epoch"]},
                     "best_val_mrr": best_val}, out)
         print(f"Saved: {out} (best epoch {best_state['epoch']}, "

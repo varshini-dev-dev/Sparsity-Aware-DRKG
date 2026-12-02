@@ -6,3 +6,8 @@ scikit-learn
 scipy
 networkx
 tqdm
+sentence-transformers
+streamlit
+pyvis
+requests
+

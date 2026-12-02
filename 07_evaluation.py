@@ -1,23 +1,26 @@
 """
 07_evaluation.py — Stage 7: final stratified evaluation (D5/D6/D7/D8/D9).
 
-Loads the stage-01 checkpoint and ALL trained models from stages 02-06 and
-evaluates every model on the test split with the ONE reusable, correct
-evaluation path (kg_common.filtered_rank / evaluate_stratified):
+Loads the stage-01 checkpoint and ALL trained models and evaluates every model
+on the test split with the ONE reusable, correct evaluation path
+(kg_common.filtered_rank / evaluate_stratified):
 
     given a DISEASE, rank all Compound:: candidates (never Disease::), with
     standard filtered setting (other known-true drugs of the same disease are
     removed from the candidate pool; the true compound is kept).
 
+Models evaluated:
+    TransE (02), ComplEx (03), Vanilla R-GCN (04),
+    Sparsity-aware GAT (05 — the proposed model: MLP fusion + relational GAT +
+        inverse-degree attention + self-adversarial margin loss),
+    4 ablations of the proposed model (06),
+    Optimized sparsity-aware R-GCN (11 — included when its checkpoint exists).
+
 Outputs:
     results/stratified_results.csv      one row per model x group
-                                        (OVERALL/LOW/MEDIUM/HIGH) with MRR,
-                                        Hits@1/3/10, mean/median rank, SUPPORT.
-    results/statistical_comparison.csv  Wilcoxon signed-rank tests + paired
-                                        sign tests, sparsity-aware vs vanilla
-                                        R-GCN, overall and per group.
-Also prints the final summary table.
-
+    results/statistical_comparison.csv  Wilcoxon signed-rank + paired sign test,
+                                        proposed vs vanilla R-GCN, overall and
+                                        per group
 Run AFTER: 01-06. Fully standalone: no retraining, results in seconds.
 """
 
@@ -38,12 +41,20 @@ stage05 = importlib_util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stage05)
 
 
-def load_model_modules():
+def load_stage04():
     spec04 = importlib_util.spec_from_file_location(
         "stage04_model", Path(__file__).resolve().parent / "04_vanilla_rgcn.py")
     stage04 = importlib_util.module_from_spec(spec04)
     spec04.loader.exec_module(stage04)
     return stage04
+
+
+def load_stage11():
+    spec11 = importlib_util.spec_from_file_location(
+        "stage11_model", Path(__file__).resolve().parent / "11_optimized_sparsity.py")
+    stage11 = importlib_util.module_from_spec(spec11)
+    spec11.loader.exec_module(stage11)
+    return stage11
 
 
 def build_score_fns(ckpt):
@@ -72,30 +83,15 @@ def build_score_fns(ckpt):
     def complex_score(cand_ids, disease_id):
         hr, hi = er[cand_ids], ei[cand_ids]
         tr_, ti_ = er[disease_id], ei[disease_id]
-        return ((hr * rr - hi * ri) * tr_ + (hr * ri + hi * rr) * ti_).sum(dim=-1)
+        return (hr * rr - hi * ri) * tr_ + (hr * ri + hi * rr) * ti_
     score_fns["ComplEx"] = complex_score
 
-    # ---------------- GNN models (vanilla, sparsity-aware, ablations) -------
+    # ---------------- Vanilla R-GCN (04) ----------------
     edge_index = ckpt["gnn_edge_index"]
     edge_type = ckpt["gnn_edge_type"]
     n_nodes, n_rel = ckpt["n_nodes"], ckpt["n_subrel"]
     treats_rel = ckpt["treats_local_rel"]
-
-    def gnn_score(state, cls, use_gate, use_rw):
-        model = cls(n_nodes, n_rel, 64, 30, treats_rel,
-                    use_self_gate=use_gate, use_loss_reweighting=use_rw)
-        model.load_state_dict(state["state_dict"])
-        model.eval()
-        with torch.no_grad():
-            z = model.encode(edge_index, edge_type)
-        rel_vec = model.rel_vec.detach()
-
-        def score(cand_ids, disease_id):
-            return (z[cand_ids] * rel_vec * z[disease_id]).sum(dim=1)
-        return score
-
-    stage04 = load_model_modules()
-
+    stage04 = load_stage04()
     van = torch.load(CKPT_DIR / "vanilla_rgcn.pt", weights_only=False)
     van_model = stage04.VanillaRGCN(n_nodes, n_rel, 64, 30, treats_rel)
     van_model.load_state_dict(van["state_dict"])
@@ -108,18 +104,54 @@ def build_score_fns(ckpt):
                 * van_z[disease_id]).sum(dim=1)
     score_fns["Vanilla R-GCN"] = vanilla_score
 
-    # FIX: Now loading optimized_sparsity.pt
-    spa = torch.load(CKPT_DIR / "optimized_sparsity.pt", weights_only=False)
-    score_fns["Sparsity-aware R-GCN"] = gnn_score(
-        spa, stage05.SparsityAwareRGCN, True, True)
-        
-    for ab_file, label, gate, rw in [
-        ("ablation_selfgate_only", "Ablation: self-gate only", True, False),
-        ("ablation_reweighting_only", "Ablation: reweighting only", False, True),
-        ("ablation_neither", "Ablation: neither", False, False),
+    # ---------------- Sparsity-aware GAT family (05 + 06 ablations) ----------
+    def gnn_score(state):
+        """Rebuild a trained sparsity-aware model from its checkpoint; the
+        constructor flags are read from the checkpoint's saved config."""
+        cfg = state["config"]
+        model = stage05.build_model(
+            ckpt, use_feature_fusion=cfg["use_feature_fusion"],
+            use_degree_weighting=cfg["use_degree_weighting"],
+            use_loss_reweighting=cfg["use_loss_reweighting"],
+            loss_type=cfg["loss_type"])
+        model.load_state_dict(state["state_dict"])
+        model.eval()
+        with torch.no_grad():
+            z = model.encode(edge_index, edge_type)
+        rel_vec = model.rel_vec.detach()
+
+        def score(cand_ids, disease_id):
+            return (z[cand_ids] * rel_vec * z[disease_id]).sum(dim=1)
+        return score
+
+    spa = torch.load(CKPT_DIR / "sparsity_aware_rgcn.pt", weights_only=False)
+    score_fns["Sparsity-aware GAT (proposed)"] = gnn_score(spa)
+    for ab_file, label in [
+        ("ablation_nofusion", "Ablation: no feature fusion"),
+        ("ablation_nodegreeweight", "Ablation: no degree weighting"),
+        ("ablation_bce", "Ablation: BCE loss"),
+        ("ablation_noreweight", "Ablation: no loss reweighting"),
     ]:
         st = torch.load(CKPT_DIR / f"{ab_file}.pt", weights_only=False)
-        score_fns[label] = gnn_score(st, stage05.SparsityAwareRGCN, gate, rw)
+        score_fns[label] = gnn_score(st)
+
+    # ---------------- Optional: optimized sparsity R-GCN (stage 11) ----------
+    opt_path = CKPT_DIR / "optimized_sparsity.pt"
+    if opt_path.exists():
+        stage11 = load_stage11()
+        st11 = torch.load(opt_path, weights_only=False)
+        m11 = stage11.SparsityAwareRGCN(
+            n_nodes, n_rel, stage11.DIM, stage11.NUM_BASES, treats_rel,
+            use_self_gate=True, use_loss_reweighting=True)
+        m11.load_state_dict(st11["state_dict"])
+        m11.eval()
+        with torch.no_grad():
+            z11 = m11.encode(edge_index, edge_type)
+
+        def opt_score(cand_ids, disease_id):
+            return (z11[cand_ids] * m11.rel_vec.detach()
+                    * z11[disease_id]).sum(dim=1)
+        score_fns["Optimized sparsity R-GCN (stage 11)"] = opt_score
 
     return score_fns
 
@@ -154,10 +186,11 @@ def main():
         CKPT_DIR / "transe_model.pt",
         CKPT_DIR / "complex_model.pt",
         CKPT_DIR / "vanilla_rgcn.pt",
-        CKPT_DIR / "optimized_sparsity.pt",  # FIX: Required checkpoint updated
-        CKPT_DIR / "ablation_selfgate_only.pt",
-        CKPT_DIR / "ablation_reweighting_only.pt",
-        CKPT_DIR / "ablation_neither.pt",
+        CKPT_DIR / "sparsity_aware_rgcn.pt",
+        CKPT_DIR / "ablation_nofusion.pt",
+        CKPT_DIR / "ablation_nodegreeweight.pt",
+        CKPT_DIR / "ablation_bce.pt",
+        CKPT_DIR / "ablation_noreweight.pt",
     ])
     ckpt = load_splits()
     test_triples = ckpt["test_triples"]
@@ -193,15 +226,15 @@ def main():
     results.to_csv(out1, index=False)
     print(f"\nSaved: {out1}")
 
-    section("07: STATISTICAL COMPARISON — sparsity-aware vs vanilla R-GCN")
-    spa = per_model_records["Sparsity-aware R-GCN"]
+    section("07: STATISTICAL COMPARISON — proposed (sparsity-aware GAT) vs vanilla R-GCN")
+    spa = per_model_records["Sparsity-aware GAT (proposed)"]
     van = per_model_records["Vanilla R-GCN"]
-    stat_rows = [dict(comparison="sparsity_vs_vanilla", group="OVERALL",
+    stat_rows = [dict(comparison="sparsityGAT_vs_vanilla", group="OVERALL",
                       **statistical_tests(spa, van))]
     for tier in ["LOW", "MEDIUM", "HIGH"]:
         s = [x for x in spa if x["group"] == tier]
         v = [x for x in van if x["group"] == tier]
-        stat_rows.append(dict(comparison="sparsity_vs_vanilla", group=tier,
+        stat_rows.append(dict(comparison="sparsityGAT_vs_vanilla", group=tier,
                               **statistical_tests(s, v)))
     stat_df = pd.DataFrame(stat_rows)
     out2 = RESULTS_DIR / "statistical_comparison.csv"

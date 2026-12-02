@@ -143,9 +143,11 @@ def main():
     tier_ranked = {tier: [] for tier in ["LOW", "MEDIUM", "HIGH"]}
     if spa_path.exists():
         state = torch.load(spa_path, weights_only=False)
-        model = stage05.SparsityAwareRGCN(
-            ckpt["n_nodes"], ckpt["n_subrel"], 64, 30,
-            ckpt["treats_local_rel"], True, True)
+        model = stage05.build_model(
+            ckpt, use_feature_fusion=state["config"]["use_feature_fusion"],
+            use_degree_weighting=state["config"]["use_degree_weighting"],
+            use_loss_reweighting=state["config"]["use_loss_reweighting"],
+            loss_type=state["config"]["loss_type"])
         model.load_state_dict(state["state_dict"])
         model.eval()
         with torch.no_grad():
